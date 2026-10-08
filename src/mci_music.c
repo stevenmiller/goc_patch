@@ -1,4 +1,4 @@
-/*
+﻿/*
  * MCI music replacement. GOG's PATCH.dll turns the game's CD-audio commands into mciSendCommandA calls on
  * Music\N.mp3. Windows 11 routes those through DirectShow, whose AC3 decoder fail-fasts and kills the process.
  * We intercept mp3 devices and play them with miniaudio instead; everything else is forwarded to winmm.
@@ -31,6 +31,28 @@ static int g_engine_ok, g_engine_tried;
 static char g_game_dir[MAX_PATH];
 static CRITICAL_SECTION g_cs;
 static int g_cs_init;
+
+/* Debug: [debug] autoplay_track=N starts Music\N.mp3 a few seconds after launch, to test the audio chain. */
+static int g_autoplay_track;
+static VOID CALLBACK autoplay_tick(HWND w, UINT m, UINT_PTR id, DWORD now) {
+    (void)w; (void)m; (void)now;
+    KillTimer(NULL, id);
+    char name[MAX_PATH];
+    wsprintfA(name, "%s\\Music\\%d.mp3", g_game_dir, g_autoplay_track);
+    MCI_OPEN_PARMSA op = {0};
+    op.lpstrElementName = name;
+    MCIERROR r = mci_send_command(0, MCI_OPEN, MCI_OPEN_ELEMENT, (DWORD_PTR)&op);
+    shim_log("autoplay: open %s -> %#lx dev=%u", name, (unsigned long)r, op.wDeviceID);
+    if (!r) {
+        MCI_PLAY_PARMS pp = {0};
+        r = mci_send_command(op.wDeviceID, MCI_PLAY, 0, (DWORD_PTR)&pp);
+        shim_log("autoplay: play -> %#lx", (unsigned long)r);
+    }
+}
+void mci_set_autoplay(int track) {
+    g_autoplay_track = track;
+    if (track > 0) SetTimer(NULL, 0, 6000, autoplay_tick);
+}
 
 void mci_music_init(const char *game_dir) {
     lstrcpynA(g_game_dir, game_dir, MAX_PATH);
@@ -244,6 +266,80 @@ MCIERROR WINAPI mci_send_command(MCIDEVICEID id, UINT msg, DWORD_PTR flags, DWOR
     return r;
 }
 
+typedef MCIERROR (WINAPI *mci_fn)(MCIDEVICEID, UINT, DWORD_PTR, DWORD_PTR);
+
+/* PATCH.dll's MCI dispatcher: push ebp; mov ebp,esp; mov eax,[ebp+0xc]; add eax,0xfffff7fd (msg - 0x803). Only trust
+ * it if those bytes are exactly there, so a different build of the DLL is left alone. */
+static mci_fn find_patch_dispatch(void) {
+    static int checked;
+    static mci_fn fn;
+    if (!checked) {
+        static const BYTE sig[] = {0x55, 0x8b, 0xec, 0x8b, 0x45, 0x0c, 0x05, 0xfd, 0xf7, 0xff, 0xff};
+        HMODULE pm = GetModuleHandleA("PATCH.dll");
+        if (pm) {
+            BYTE *p = (BYTE *)pm + 0x2c70;
+            if (!IsBadReadPtr(p, sizeof sig) && !memcmp(p, sig, sizeof sig)) fn = (mci_fn)p;
+            checked = 1;
+            shim_log("PATCH.dll MCI dispatcher %s", fn ? "located (direct routing enabled)" : "NOT recognised; using the normal import chain");
+        }
+    }
+    return fn;
+}
+
+/*
+ * Game-facing MCI entry point (installed on the exe's mciSendCommandA import).
+ *
+ * GOG's PATCH.dll emulates the CD drive (fake device id, tracks -> Music\N.mp3) by detouring winmm. On current
+ * Windows that detour does not reliably see the game's calls, and cnc-ddraw (which hooks mciSendCommandA for MCI
+ * video fixes) replaces PATCH.dll's own import afterwards, diverting its mp3 playback to the real MCI where it fails
+ * silently. The visible result is a game that never plays music. So:
+ *   1. call PATCH.dll's dispatcher directly (located by signature, so another build is left alone), and
+ *   2. put our mp3 player back in front of PATCH.dll's import before each command.
+ */
+MCIERROR (WINAPI *g_exe_next_mciSendCommandA)(MCIDEVICEID, UINT, DWORD_PTR, DWORD_PTR);
+static int g_trace_mci;
+void mci_set_trace(int on) { g_trace_mci = on; }
+
+#define PATCH_FAKE_CD_ID 7777461   /* device id PATCH.dll hands out for the emulated CD */
+
+MCIERROR WINAPI mci_exe_logger(MCIDEVICEID id, UINT msg, DWORD_PTR flags, DWORD_PTR param) {
+    if (g_trace_mci) {
+        if (msg == MCI_OPEN && param) {
+            MCI_OPEN_PARMSA *p = (MCI_OPEN_PARMSA *)param;
+            shim_log("GAME OPEN flags=%#lx type=%s elem=%s", (unsigned long)flags,
+                     (flags & MCI_OPEN_TYPE) && (ULONG_PTR)p->lpstrDeviceType >= 0x10000 ? p->lpstrDeviceType : "-",
+                     (flags & MCI_OPEN_ELEMENT) ? p->lpstrElementName : "-");
+        } else if (msg == MCI_PLAY && param) {
+            MCI_PLAY_PARMS *p = (MCI_PLAY_PARMS *)param;
+            shim_log("GAME PLAY id=%u flags=%#lx from=%#lx to=%#lx", id, (unsigned long)flags, (unsigned long)p->dwFrom, (unsigned long)p->dwTo);
+        } else if (msg == MCI_STATUS && param) {
+            MCI_STATUS_PARMS *p = (MCI_STATUS_PARMS *)param;
+            shim_log("GAME STATUS id=%u item=%#lx track=%lu", id, (unsigned long)p->dwItem, (unsigned long)p->dwTrack);
+        } else {
+            shim_log("GAME CMD id=%u msg=%#x flags=%#lx", id, msg, (unsigned long)flags);
+        }
+    }
+
+    MCIERROR r;
+    mci_fn patch_dispatch = find_patch_dispatch();
+    if (patch_dispatch) {
+        void *prev = NULL;
+        if (hook_iat(GetModuleHandleA("PATCH.dll"), "winmm.dll", "mciSendCommandA", (void *)mci_send_command, &prev) == 1)
+            shim_log("PATCH.dll's mciSendCommandA import had been replaced (%p); mp3 player re-installed in front", prev);
+        r = patch_dispatch(id, msg, flags, param);
+        if (r == MCIERR_UNSUPPORTED_FUNCTION && id != PATCH_FAKE_CD_ID && g_exe_next_mciSendCommandA)
+            r = g_exe_next_mciSendCommandA(id, msg, flags, param);   /* not a CD command: let the system handle it */
+    } else {
+        r = g_exe_next_mciSendCommandA(id, msg, flags, param);
+    }
+
+    if (g_trace_mci) {
+        if (msg == MCI_STATUS && param) shim_log("GAME   -> %#lx return=%lu", (unsigned long)r, (unsigned long)((MCI_STATUS_PARMS *)param)->dwReturn);
+        else shim_log("GAME   -> %#lx", (unsigned long)r);
+    }
+    return r;
+}
 BOOL WINAPI mci_get_error_string(MCIERROR e, LPSTR buf, UINT n) {
     return g_real_mciGetErrorStringA(e, buf, n);
 }
+
