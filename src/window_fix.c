@@ -1,4 +1,4 @@
-/*
+﻿/*
  * Child-window scaling for Gangsters' native menu controls.
  *
  * Background: the game's menus use real Win32 child controls (owner-drawn BUTTONs, STATICs) positioned in *game*
@@ -186,13 +186,214 @@ static BOOL CALLBACK repaint_child(HWND h, LPARAM lp) {
     return TRUE;
 }
 
+static void flush_pending_statics(void);
+
 static VOID CALLBACK repaint_tick(HWND unused, UINT msg, UINT_PTR id, DWORD now) {
     (void)unused; (void)msg; (void)id; (void)now;
     static int busy;
-    if (busy || !g_game_root || !IsWindow(g_game_root)) return;
+    if (busy) return;
     busy = 1;
+    flush_pending_statics();
+    if (!g_game_root || !IsWindow(g_game_root)) { busy = 0; return; }
     EnumChildWindows(g_game_root, repaint_child, (LPARAM)g_game_root);
     busy = 0;
+}
+
+/*
+ * Regular text controls (list boxes, edit boxes, static text, check boxes ...): the game sets up their fonts at
+ * design size, so after scaling the control the text would stay tiny. Give them the same font scaled by the
+ * UI factor. The game may call WM_SETFONT itself later; we re-apply after it, and remember the fonts we created
+ * so we never scale a font twice.
+ */
+static HFONT g_fonts[48];
+static int g_nfonts;
+static int g_in_setfont;
+
+static int is_our_font(HFONT f) {
+    for (int i = 0; i < g_nfonts; i++) if (g_fonts[i] == f) return 1;
+    return 0;
+}
+
+static HFONT scaled_font_from(HFONT cur, double s) {
+    LOGFONTA lf;
+    if (!cur) cur = (HFONT)GetStockObject(DEFAULT_GUI_FONT);
+    if (!GetObjectA(cur, sizeof lf, &lf)) return NULL;
+    if (!lf.lfHeight) lf.lfHeight = -13;
+    lf.lfHeight = (LONG)(lf.lfHeight * s - (lf.lfHeight < 0 ? 0.5 : -0.5));
+    lf.lfWidth = 0;
+    if (lf.lfQuality == DEFAULT_QUALITY) lf.lfQuality = ANTIALIASED_QUALITY;
+    for (int i = 0; i < g_nfonts; i++) {   /* reuse an identical font */
+        LOGFONTA o;
+        if (GetObjectA(g_fonts[i], sizeof o, &o) && !memcmp(&o, &lf, sizeof lf)) return g_fonts[i];
+    }
+    HFONT f = CreateFontIndirectA(&lf);
+    if (f && g_nfonts < 48) g_fonts[g_nfonts++] = f;
+    return f;
+}
+
+static int is_scalable_text_class(const char *cls) {
+    return !lstrcmpiA(cls, "STATIC") || !lstrcmpiA(cls, "EDIT") || !lstrcmpiA(cls, "LISTBOX") ||
+           !lstrcmpiA(cls, "COMBOBOX") || !lstrcmpiA(cls, "BUTTON") || !lstrcmpiA(cls, "SCROLLBAR");
+}
+
+typedef struct { HWND h; HFONT scaled; } FontMap;
+static FontMap g_fontmap[256];
+
+static HFONT mapped_font(HWND h) {
+    for (int i = 0; i < 256; i++) if (g_fontmap[i].h == h) return g_fontmap[i].scaled;
+    return NULL;
+}
+
+/* `src` = the font the game just assigned (WM_SETFONT wParam), or NULL to query the control. */
+static void scale_control_font(HWND h, HFONT src, int from_setfont) {
+    char cls[32] = "";
+    Map m;
+    HWND parent = GetParent(h);
+    if (g_in_setfont || !parent || !(GetWindowLongA(h, GWL_STYLE) & WS_CHILD)) return;
+    GetClassNameA(h, cls, sizeof cls);
+    if (!is_scalable_text_class(cls) || is_owner_draw_button(h, cls)) return;
+    if (!get_child_map(parent, &m)) return;
+    HFONT cur = from_setfont ? src : (HFONT)SendMessageA(h, WM_GETFONT, 0, 0);
+    if (cur && is_our_font(cur)) return;
+    HFONT f = scaled_font_from(cur, m.sy);
+    if (!f) return;
+    int slot = -1;
+    for (int i = 0; i < 256; i++) {
+        if (g_fontmap[i].h == h) { slot = i; break; }
+        if (slot < 0 && !g_fontmap[i].h) slot = i;
+    }
+    if (slot >= 0) { g_fontmap[slot].h = h; g_fontmap[slot].scaled = f; }
+    g_in_setfont = 1;
+    SendMessageA(h, WM_SETFONT, (WPARAM)f, TRUE);
+    g_in_setfont = 0;
+    if (g_verbose) shim_log("scaled font of %s control %p (x%.2f)", cls, (void *)h, m.sy);
+}
+
+/*
+ * Plain text statics (scenario descriptions, names, headings ...). The game relies on them painting transparently
+ * (hollow brush from WM_CTLCOLORSTATIC) straight onto the screen. Their pixels do not survive in our composition, so
+ * - like the buttons - they become per-pixel-alpha layered windows that we render: the game's own text colour (asked
+ * of its WM_CTLCOLORSTATIC handler), the scaled font, alignment and word wrap, with a fully transparent background.
+ */
+static LabelState g_statics[256];
+typedef struct { HWND h; COLORREF col; } StaticColour;
+static StaticColour g_scolor[256];
+static HWND g_pending[64];
+static int g_npending;
+
+/* Called after the game's WM_CTLCOLORSTATIC handler ran: remember the text colour it set and queue a render. */
+static void note_static_colour(HWND parent, HDC dc, HWND ctl) {
+    (void)parent;
+    if (!ctl || !IsWindow(ctl)) return;
+    COLORREF c = GetTextColor(dc);
+    int slot = -1;
+    for (int i = 0; i < 256; i++) {
+        if (g_scolor[i].h == ctl) { slot = i; break; }
+        if (slot < 0 && !g_scolor[i].h) slot = i;
+    }
+    if (slot < 0) return;
+    int changed = g_scolor[slot].h != ctl || g_scolor[slot].col != c;
+    g_scolor[slot].h = ctl; g_scolor[slot].col = c;
+    if (changed && g_npending < 64) g_pending[g_npending++] = ctl;
+}
+
+static int is_text_static(HWND h, const char *cls) {
+    if (lstrcmpiA(cls, "STATIC")) return 0;
+    DWORD t = GetWindowLongA(h, GWL_STYLE) & SS_TYPEMASK;
+    return t == SS_LEFT || t == SS_CENTER || t == SS_RIGHT || t == SS_LEFTNOWORDWRAP;
+}
+
+static void render_static(HWND h) {
+    RECT rc;
+    HWND parent = GetParent(h);
+    if (!parent || !real_GetWindowRect(h, &rc)) return;
+    int w = rc.right - rc.left, hgt = rc.bottom - rc.top;
+    if (w <= 0 || hgt <= 0) return;
+    /* the colour the game chose for this control, seen when it last painted it (see note_static_colour) */
+    COLORREF col = 0;
+    int have = 0;
+    for (int i = 0; i < 256; i++) if (g_scolor[i].h == h) { col = g_scolor[i].col; have = 1; break; }
+    if (!have) return;            /* not painted by the game yet: leave it to the system until we know its colour */
+    col = ((col >> 24) == 1) ? RGB(255, 255, 255) : (col & 0xFFFFFF);   /* palette index: cannot be resolved here */
+    if (!(GetWindowLongA(h, GWL_EXSTYLE) & WS_EX_LAYERED)) SetWindowLongA(h, GWL_EXSTYLE, GetWindowLongA(h, GWL_EXSTYLE) | WS_EX_LAYERED);
+
+    int len = GetWindowTextLengthA(h);
+    char *txt = (char *)HeapAlloc(GetProcessHeap(), HEAP_ZERO_MEMORY, (size_t)len + 2);
+    if (!txt) return;
+    GetWindowTextA(h, txt, len + 1);
+
+    HDC screen = GetDC(NULL), mem = CreateCompatibleDC(screen);
+
+    HFONT font = mapped_font(h);
+    if (!font) font = (HFONT)SendMessageA(h, WM_GETFONT, 0, 0);
+    unsigned key = label_key(txt, 0, w, hgt) ^ (unsigned)col * 2654435761u ^ (unsigned)(ULONG_PTR)font;
+    LabelState *slot = NULL;
+    for (int i = 0; i < 256; i++) {
+        if (g_statics[i].h == h) { slot = &g_statics[i]; break; }
+        if (!slot && !g_statics[i].h) slot = &g_statics[i];
+    }
+    if (slot && slot->h == h && slot->key == key) goto done;
+    if (slot) { slot->h = h; slot->key = key; }
+
+    BITMAPINFO bi = {{sizeof(BITMAPINFOHEADER), w, -hgt, 1, 32, BI_RGB, 0, 0, 0, 0, 0}};
+    unsigned char *bits = NULL;
+    HBITMAP bmp = CreateDIBSection(screen, &bi, DIB_RGB_COLORS, (void **)&bits, NULL, 0);
+    if (bmp && bits) {
+        HGDIOBJ old = SelectObject(mem, bmp);
+        memset(bits, 0, (size_t)w * hgt * 4);
+        HGDIOBJ oldf = font ? SelectObject(mem, font) : NULL;
+        SetBkMode(mem, TRANSPARENT);
+        SetTextColor(mem, RGB(255, 255, 255));
+        DWORD style = GetWindowLongA(h, GWL_STYLE), t = style & SS_TYPEMASK;
+        UINT fl = DT_NOPREFIX | DT_TOP | (t == SS_CENTER ? DT_CENTER : t == SS_RIGHT ? DT_RIGHT : DT_LEFT) |
+                  (t == SS_LEFTNOWORDWRAP ? DT_SINGLELINE : DT_WORDBREAK);
+        RECT tr = {0, 0, w, hgt};
+        DrawTextA(mem, txt, -1, &tr, fl);
+        if (oldf) SelectObject(mem, oldf);
+        GdiFlush();
+        const int cr = GetRValue(col), cg = GetGValue(col), cb = GetBValue(col);
+        unsigned char *p = bits;
+        for (int i = 0; i < w * hgt; i++, p += 4) {
+            int a = p[1];                                  /* glyph coverage; 0 elsewhere = fully transparent */
+            p[0] = (unsigned char)(cb * a / 255);
+            p[1] = (unsigned char)(cg * a / 255);
+            p[2] = (unsigned char)(cr * a / 255);
+            p[3] = (unsigned char)a;
+        }
+        POINT src = {0, 0};
+        SIZE sz = {w, hgt};
+        BLENDFUNCTION bf = {AC_SRC_OVER, 0, 255, AC_SRC_ALPHA};
+        BOOL ok = UpdateLayeredWindow(h, screen, NULL, &sz, mem, &src, 0, &bf, ULW_ALPHA);
+        if (g_verbose) {
+            LOGFONTA lf = {0};
+            if (font) GetObjectA(font, sizeof lf, &lf);
+            shim_log("render_static %p %dx%d colour=%06lx font=%p(h=%ld ours=%d '%s') ok=%d text='%.40s'", (void *)h, w, hgt,
+                     (unsigned long)col, (void *)font, lf.lfHeight, is_our_font(font), lf.lfFaceName, ok, txt);
+        }
+        SelectObject(mem, old);
+        DeleteObject(bmp);
+    }
+done:
+    DeleteDC(mem);
+    ReleaseDC(NULL, screen);
+    HeapFree(GetProcessHeap(), 0, txt);
+}
+
+static void refresh_static(HWND h) {
+    char cls[32] = "";
+    Map m;
+    HWND parent = GetParent(h);
+    if (!parent || !(GetWindowLongA(h, GWL_STYLE) & WS_CHILD)) return;
+    GetClassNameA(h, cls, sizeof cls);
+    if (is_text_static(h, cls) && get_child_map(parent, &m)) render_static(h);
+}
+
+static void flush_pending_statics(void) {
+    HWND todo[64];
+    int n = g_npending;
+    memcpy(todo, g_pending, sizeof(HWND) * n);
+    g_npending = 0;
+    for (int i = 0; i < n; i++) if (IsWindow(todo[i])) refresh_static(todo[i]);
 }
 
 /* ---------- hooks ---------- */
@@ -223,6 +424,15 @@ static LRESULT CALLBACK cbt_proc(int code, WPARAM wp, LPARAM lp) {
 static LRESULT CALLBACK ret_proc(int code, WPARAM wp, LPARAM lp) {
     if (code == HC_ACTION && g_enabled && g_render_labels) {
         const CWPRETSTRUCT *r = (const CWPRETSTRUCT *)lp;
+        if (g_verbose && (r->message == WM_CTLCOLORSTATIC || r->message == WM_ERASEBKGND || r->message == WM_PAINT)) {
+            char cls[32] = "";
+            GetClassNameA(r->hwnd, cls, sizeof cls);
+            static int n;
+            if (n++ < 60)
+                shim_log("msg %#x to %s %p -> %p (wParam=%p lParam=%p)", r->message, cls, (void *)r->hwnd, (void *)r->lResult,
+                         (void *)r->wParam, (void *)r->lParam);
+        }
+        if (r->message == WM_CTLCOLORSTATIC) note_static_colour(r->hwnd, (HDC)r->wParam, (HWND)r->lParam);
         switch (r->message) {
         case WM_CREATE: {
             char cls[32] = "";
@@ -232,9 +442,19 @@ static LRESULT CALLBACK ret_proc(int code, WPARAM wp, LPARAM lp) {
             if (GetParent(h) && is_owner_draw_button(h, cls) && get_child_map(GetParent(h), &m)) {
                 SetWindowLongA(h, GWL_EXSTYLE, GetWindowLongA(h, GWL_EXSTYLE) | WS_EX_LAYERED);
                 render_label(h);
+            } else {
+                scale_control_font(h, NULL, 0);
+                refresh_static(h);
             }
             break;
         }
+        case WM_SETFONT:
+            scale_control_font(r->hwnd, (HFONT)r->wParam, 1);
+            refresh_static(r->hwnd);
+            break;
+        case WM_INITDIALOG:
+            for (HWND c = GetWindow(r->hwnd, GW_CHILD); c; c = GetWindow(c, GW_HWNDNEXT)) scale_control_font(c, NULL, 0);
+            break;
         case WM_SETTEXT:
         case WM_ENABLE:
         case WM_SIZE:
@@ -242,6 +462,7 @@ static LRESULT CALLBACK ret_proc(int code, WPARAM wp, LPARAM lp) {
         case WM_DRAWITEM:
         case WM_PAINT: {
             HWND h = r->message == WM_DRAWITEM ? ((const DRAWITEMSTRUCT *)r->lParam)->hwndItem : r->hwnd;
+            if (h && r->message != WM_DRAWITEM && r->message != WM_PAINT) refresh_static(h);   /* text/size/visibility changed */
             if (h && (GetWindowLongA(h, GWL_EXSTYLE) & WS_EX_LAYERED)) {
                 char cls[32] = "";
                 GetClassNameA(h, cls, sizeof cls);
@@ -339,3 +560,4 @@ void window_fix_install(void) {
     if (g_render_labels) SetTimer(NULL, 0, 50, repaint_tick);   /* runs on this (the game's) thread */
     shim_log("window fix: hooks CBT=%p RET=%p (thread %lu)", (void *)g_cbt, (void *)g_ret, (unsigned long)tid);
 }
+
