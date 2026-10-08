@@ -1,0 +1,9 @@
+EXPORTS
+  DirectXDeviceDriverSetupA=DSETUP_orig.DirectXDeviceDriverSetupA @1
+  DirectXDeviceDriverSetupW=DSETUP_orig.DirectXDeviceDriverSetupW @2
+  DirectXRegisterApplicationA=DSETUP_orig.DirectXRegisterApplicationA @3
+  DirectXRegisterApplicationW=DSETUP_orig.DirectXRegisterApplicationW @4
+  DirectXSetupA=DSETUP_orig.DirectXSetupA @5
+  DirectXSetupIsJapan=DSETUP_orig.DirectXSetupIsJapan @6
+  DirectXSetupIsJapanNec=DSETUP_orig.DirectXSetupIsJapanNec @7
+  DirectXSetupW=DSETUP_orig.DirectXSetupW @8
