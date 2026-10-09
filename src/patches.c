@@ -59,6 +59,16 @@ static int patch(DWORD va, const BYTE *expect, const BYTE *repl, size_t n, const
 extern BOOL WINAPI fix_GetWindowRect_game_space(HWND, LPRECT);
 static BOOL (WINAPI *g_gwr_game_space_ptr)(HWND, LPRECT) = fix_GetWindowRect_game_space;
 
+/*
+ * Fix 3: the same painter ends with a single TextOutA that draws the button label at screen resolution straight onto
+ * whatever DC it was given. We render the labels ourselves (overlay popups), and that duplicate flashes onto the
+ * screen whenever the game triggers the painter. Turn that one call into a no-op (the DrawTextA calls before it
+ * only measure text).
+ *   0x64386e: call dword ptr [0x905ac0]   (FF 15 C0 5A 90 00)   ; TextOutA
+ */
+static BOOL WINAPI noop_text_out(HDC dc, int x, int y, LPCSTR s, int n) { (void)dc; (void)x; (void)y; (void)s; (void)n; return TRUE; }
+static BOOL (WINAPI *g_noop_text_out_ptr)(HDC, int, int, LPCSTR, int) = noop_text_out;
+
 /* Debug: periodically dump the game's CD-player object (global pointer at 0x7c001c) to the log. */
 static VOID CALLBACK cd_dump_tick(HWND w, UINT m, UINT_PTR id, DWORD now) {
     (void)w; (void)m; (void)id; (void)now;
@@ -88,5 +98,12 @@ void apply_exe_patches(void) {
         DWORD slot = (DWORD)(DWORD_PTR)&g_gwr_game_space_ptr;
         memcpy(repl + 2, &slot, 4);
         patch(0x642ecd, expect, repl, 6, "button painter GetWindowRect");
+    }
+    {
+        static const BYTE expect[6] = {0xff, 0x15, 0xc0, 0x5a, 0x90, 0x00};
+        BYTE repl[6] = {0xff, 0x15, 0, 0, 0, 0};
+        DWORD slot = (DWORD)(DWORD_PTR)&g_noop_text_out_ptr;
+        memcpy(repl + 2, &slot, 4);
+        patch(0x64386e, expect, repl, 6, "button painter TextOutA (labels are drawn by the overlay)");
     }
 }

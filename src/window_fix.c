@@ -261,33 +261,6 @@ static void render_label(HWND h) {
  */
 static HWND g_game_root;
 
-/*
- * While we emulate a repaint, the painter fetches the *game window's* DC (GetDC) and draws its own small GDI
- * label there at screen resolution - a tiny duplicate of the label we render in the overlay. Give it a throwaway
- * memory DC for the duration so those pixels never reach the screen. (The bar art is drawn with DirectDraw blits
- * and is unaffected.)
- */
-HDC (WINAPI *g_next_GetDC)(HWND);
-int (WINAPI *g_next_ReleaseDC)(HWND, HDC);
-static int g_in_painter;
-static HDC g_scratch_dc[8];
-
-HDC WINAPI fix_GetDC(HWND h) {
-    if (g_in_painter) {
-        HDC dc = CreateCompatibleDC(NULL);
-        if (dc) {
-            for (int i = 0; i < 8; i++) if (!g_scratch_dc[i]) { g_scratch_dc[i] = dc; return dc; }
-            DeleteDC(dc);
-        }
-    }
-    return g_next_GetDC(h);
-}
-
-int WINAPI fix_ReleaseDC(HWND h, HDC dc) {
-    for (int i = 0; i < 8; i++) if (g_scratch_dc[i] == dc && dc) { g_scratch_dc[i] = NULL; DeleteDC(dc); return 1; }
-    return g_next_ReleaseDC(h, dc);
-}
-
 static BOOL CALLBACK repaint_child(HWND h, LPARAM lp) {
     char cls[32] = "";
     HWND root = (HWND)lp;
@@ -309,9 +282,7 @@ static BOOL CALLBACK repaint_child(HWND h, LPARAM lp) {
     }
     HDC dc = CreateCompatibleDC(NULL);   /* throwaway DC: the painter's own (tiny) label text goes nowhere; we draw labels ourselves */
     DRAWITEMSTRUCT d = {ODT_BUTTON, (UINT)GetDlgCtrlID(h), 0, ODA_DRAWENTIRE, state, h, dc, {0, 0, dw, dh}, 0};
-    g_in_painter = 1;
     for (int i = 0; i < 2; i++) SendMessageA(root, WM_DRAWITEM, d.CtlID, (LPARAM)&d);
-    g_in_painter = 0;
     DeleteDC(dc);
     return TRUE;
 }

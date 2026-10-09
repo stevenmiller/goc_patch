@@ -99,8 +99,6 @@ static void install_hooks(void) {
         int c3 = hook_iat(exe, "USER32.dll", "GetClientRect", (void *)fix_GetClientRect, (void **)&g_next_GetClientRect);
         hook_iat(exe, "USER32.dll", "GetWindowRect", (void *)fix_GetWindowRect, (void **)&g_next_GetWindowRect);
         window_fix_set_render_labels(GetPrivateProfileIntA("display", "render_button_labels", 1, g_ini_path));
-        hook_iat(exe, "USER32.dll", "GetDC", (void *)fix_GetDC, (void **)&g_next_GetDC);
-        hook_iat(exe, "USER32.dll", "ReleaseDC", (void *)fix_ReleaseDC, (void **)&g_next_ReleaseDC);
         window_fix_install();
         shim_log("child window scaling: SetWindowPos hook=%d GetClientRect hook=%d", c2, c3);
     }
@@ -240,5 +238,6 @@ BOOL WINAPI DllMain(HINSTANCE h, DWORD reason, LPVOID reserved) {
     }
     return TRUE;
 }
+
 
 
