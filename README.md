@@ -1,11 +1,11 @@
-# Gangsters: Organized Crime - Windows 11 patch
+﻿# Gangsters: Organized Crime - Windows 11 patch
 
 Makes the GOG release of *Gangsters: Organized Crime* (1998) run on modern Windows 11 PCs and high-resolution displays.
 The patch contains **no game files**: it is a handful of small DLLs and a config that sit next to your own copy of the game.
 
 ## For players
 
-Build or download `GangstersPatch.zip`, unzip it, and double-click `Install.bat`. See `payload/README.txt` for details.
+Download `GangstersPatch-v0.1.0.zip` from the [latest release](https://github.com/stevenmiller/goc_patch/releases/latest), unzip it, and double-click `Install.bat` (it finds your GOG copy automatically; `Uninstall.bat` reverts). Details: `payload/README.txt`. Only the GOG release of the game is supported.
 
 ## Problems fixed
 
@@ -52,3 +52,4 @@ Diagnostics go to `gangsters_patch.log` in the game folder; see the `[debug]` se
 
 Working on a Windows 11 / 1440p machine with the GOG release: launch, intros, menus, new game, music. Still to do: more
 in-game testing at high resolution, multiplayer (DirectPlay), higher in-game resolutions.
+
