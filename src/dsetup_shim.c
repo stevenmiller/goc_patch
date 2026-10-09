@@ -1,4 +1,4 @@
-/*
+﻿/*
  * DSETUP.dll shim for Gangsters: Organized Crime.
  *
  * gangsters.exe imports the (obsolete) DirectX setup DLL from its own folder, which makes it a reliable
@@ -99,6 +99,8 @@ static void install_hooks(void) {
         int c3 = hook_iat(exe, "USER32.dll", "GetClientRect", (void *)fix_GetClientRect, (void **)&g_next_GetClientRect);
         hook_iat(exe, "USER32.dll", "GetWindowRect", (void *)fix_GetWindowRect, (void **)&g_next_GetWindowRect);
         window_fix_set_render_labels(GetPrivateProfileIntA("display", "render_button_labels", 1, g_ini_path));
+        hook_iat(exe, "USER32.dll", "GetDC", (void *)fix_GetDC, (void **)&g_next_GetDC);
+        hook_iat(exe, "USER32.dll", "ReleaseDC", (void *)fix_ReleaseDC, (void **)&g_next_ReleaseDC);
         window_fix_install();
         shim_log("child window scaling: SetWindowPos hook=%d GetClientRect hook=%d", c2, c3);
     }
@@ -108,6 +110,7 @@ static void install_hooks(void) {
         mixer_trace_install(GetModuleHandleA(NULL));
         mixer_trace_install(GetModuleHandleA("PATCH.dll"));
     }
+
 
     if (GetPrivateProfileIntA("debug", "trace_files", 0, g_ini_path)) {
         HMODULE exe = GetModuleHandleA(NULL);
@@ -175,6 +178,33 @@ static LONG CALLBACK crash_logger(EXCEPTION_POINTERS *ep) {
     return EXCEPTION_CONTINUE_SEARCH;
 }
 
+static char g_game_dir[MAX_PATH];
+
+/* Everything that patches the game: runs on the game's main thread once all DLLs are initialised. */
+static void install_all(void) {
+    mci_music_init(g_game_dir);
+    install_hooks();
+    mci_set_autoplay(GetPrivateProfileIntA("debug", "autoplay_track", 0, g_ini_path));
+    apply_exe_patches();
+    patches_debug_cd_dump(GetPrivateProfileIntA("debug", "dump_cd_object", 0, g_ini_path));
+}
+
+#ifdef GOC_AS_DDRAW
+static void (WINAPI *g_next_GetStartupInfoA)(LPSTARTUPINFOA);
+static void WINAPI late_get_startup_info(LPSTARTUPINFOA si) {
+    static int done;
+    if (!done) {
+        done = 1;
+        /* put the original import back first so nothing else sees our stub */
+        void *self = NULL;
+        hook_iat(GetModuleHandleA(NULL), "KERNEL32.dll", "GetStartupInfoA", (void *)g_next_GetStartupInfoA, &self);
+        shim_log("late install on thread %lu", (unsigned long)GetCurrentThreadId());
+        install_all();
+    }
+    g_next_GetStartupInfoA(si);
+}
+#endif
+
 BOOL WINAPI DllMain(HINSTANCE h, DWORD reason, LPVOID reserved) {
     if (reason == DLL_PROCESS_ATTACH) {
         char p[MAX_PATH];
@@ -186,16 +216,29 @@ BOOL WINAPI DllMain(HINSTANCE h, DWORD reason, LPVOID reserved) {
         char logpath[MAX_PATH];
         wsprintfA(logpath, "%s\\gangsters_patch.log", p);
         g_log = fopen(logpath, "w");
+#ifdef GOC_AS_DDRAW
+        /* Loaded as ddraw.dll (a static dependency of GOG's PATCH.dll, so it runs before the game starts); all
+         * DirectDraw exports are forwarded to cnc-ddraw.dll by the loader. Nothing of the game is replaced. */
+        shim_log("shim attached as ddraw.dll (forwarding to cnc-ddraw.dll)");
+#else
         char orig[MAX_PATH];
         wsprintfA(orig, "%s\\DSETUP_orig.dll", p);
         HMODULE o = LoadLibraryA(orig);   /* resolves our forwarded exports */
-        shim_log("shim attached; DSETUP_orig=%p", (void *)o);
+        shim_log("shim attached as DSETUP.dll; DSETUP_orig=%p", (void *)o);
+#endif
         AddVectoredExceptionHandler(1, crash_logger);
-        mci_music_init(p);
-        install_hooks();
-        mci_set_autoplay(GetPrivateProfileIntA("debug", "autoplay_track", 0, g_ini_path));
-        apply_exe_patches();
-        patches_debug_cd_dump(GetPrivateProfileIntA("debug", "dump_cd_object", 0, g_ini_path));
+        lstrcpyA(g_game_dir, p);
+#ifdef GOC_AS_DDRAW
+        /* Our DllMain runs before PATCH.dll's and cnc-ddraw's, and both re-patch the very imports we hook. So wait
+         * until all DLL initialisation is over: the game's CRT startup calls GetStartupInfoA on the main thread
+         * right after, which is where we install everything. */
+        hook_iat(GetModuleHandleA(NULL), "KERNEL32.dll", "GetStartupInfoA", (void *)late_get_startup_info, (void **)&g_next_GetStartupInfoA);
+        shim_log("installation deferred to game startup (GetStartupInfoA hook %p)", (void *)g_next_GetStartupInfoA);
+#else
+        install_all();
+#endif
     }
     return TRUE;
 }
+
+

@@ -82,6 +82,105 @@ static int is_owner_draw_button(HWND h, const char *cls) {
     return !lstrcmpiA(cls, "BUTTON") && (GetWindowLongA(h, GWL_STYLE) & BS_TYPEMASK) == BS_OWNERDRAW;
 }
 
+/*
+ * Overlays. Each owner-drawn button / text static gets a top-level, per-pixel-alpha popup window owned by the game
+ * window and placed exactly over it. Top-level layered windows work on every Windows version without a manifest
+ * (layered *child* windows need one, and Windows only honours a newly added manifest after the exe's timestamp
+ * changes, which a plain file copy cannot do). The popup carries the label and forwards mouse input to the real
+ * control; the real control is given an empty window region so its own white face never shows. Its rectangle,
+ * visibility and enabled state - everything the game reads - are unchanged.
+ */
+typedef struct { HWND child, popup; int is_static; RECT rect; int shown; } Overlay;
+static Overlay g_ov[160];
+static ATOM g_ov_class;
+
+static Overlay *find_overlay(HWND child) {
+    for (int i = 0; i < 160; i++) if (g_ov[i].child == child) return &g_ov[i];
+    return NULL;
+}
+
+static LRESULT CALLBACK overlay_proc(HWND h, UINT msg, WPARAM wp, LPARAM lp) {
+    HWND child = (HWND)(LONG_PTR)GetWindowLongA(h, GWL_USERDATA);
+    switch (msg) {
+    case WM_MOUSEACTIVATE:
+        return MA_NOACTIVATE;
+    case WM_MOUSEMOVE: {
+        TRACKMOUSEEVENT t = {sizeof t, TME_LEAVE, h, 0};
+        TrackMouseEvent(&t);
+    }   /* fall through */
+    case WM_LBUTTONDOWN: case WM_LBUTTONUP: case WM_LBUTTONDBLCLK:
+    case WM_RBUTTONDOWN: case WM_RBUTTONUP: case WM_RBUTTONDBLCLK:
+    case WM_MBUTTONDOWN: case WM_MBUTTONUP: case WM_MOUSELEAVE:
+        /* same size and origin as the control, so client coordinates carry over unchanged */
+        if (child && IsWindow(child)) SendMessageA(child, msg, wp, lp);
+        return 0;
+    }
+    return DefWindowProcA(h, msg, wp, lp);
+}
+
+static Overlay *make_overlay(HWND child, int is_static) {
+    Overlay *ov = find_overlay(child);
+    if (ov) return ov;
+    if (!g_ov_class) {
+        WNDCLASSA wc = {0};
+        wc.style = CS_DBLCLKS;
+        wc.lpfnWndProc = overlay_proc;
+        wc.hInstance = GetModuleHandleA(NULL);
+        wc.hCursor = LoadCursorA(NULL, IDC_ARROW);
+        wc.lpszClassName = "GocPatchOverlay";
+        g_ov_class = RegisterClassA(&wc);
+        if (!g_ov_class) return NULL;
+    }
+    for (int i = 0; i < 160; i++) if (!g_ov[i].child) { ov = &g_ov[i]; break; }
+    if (!ov) return NULL;
+    HWND owner = GetAncestor(child, GA_ROOT);
+    RECT r;
+    real_GetWindowRect(child, &r);
+    DWORD ex = WS_EX_LAYERED | WS_EX_TOOLWINDOW | WS_EX_NOACTIVATE | (is_static ? WS_EX_TRANSPARENT : 0);
+    HWND popup = CreateWindowExA(ex, "GocPatchOverlay", "", WS_POPUP, r.left, r.top, r.right - r.left, r.bottom - r.top,
+                                 owner, NULL, GetModuleHandleA(NULL), NULL);
+    if (!popup) return NULL;
+    SetWindowLongA(popup, GWL_USERDATA, (LONG)(LONG_PTR)child);
+    ov->child = child; ov->popup = popup; ov->is_static = is_static; ov->rect = r; ov->shown = 0;
+    int rgn_ok = SetWindowRgn(child, CreateRectRgn(0, 0, 0, 0), FALSE);   /* the real control is invisible and takes no input */
+    if (g_verbose) {
+        HDC probe = GetDC(child);
+        RECT cb;
+        int kind = GetClipBox(probe, &cb);
+        ReleaseDC(child, probe);
+        shim_log("SetWindowRgn(%p) -> %d; clip box kind=%d (1=empty)", (void *)child, rgn_ok, kind);
+    }
+    if (g_verbose) shim_log("overlay %p created for %s %p", (void *)popup, is_static ? "static" : "button", (void *)child);
+    return ov;
+}
+
+/* Keep each popup glued to its control (position, size, visibility) and drop popups of destroyed controls. */
+static void overlay_sync_needs_render(Overlay *ov);
+static void sync_overlays(void) {
+    for (int i = 0; i < 160; i++) {
+        Overlay *ov = &g_ov[i];
+        if (!ov->child) continue;
+        if (!IsWindow(ov->child)) {
+            DestroyWindow(ov->popup);
+            memset(ov, 0, sizeof *ov);
+            continue;
+        }
+        HWND root = GetAncestor(ov->child, GA_ROOT);
+        int vis = IsWindowVisible(ov->child) && root && IsWindowVisible(root) && !IsIconic(root);
+        RECT r;
+        real_GetWindowRect(ov->child, &r);
+        if (memcmp(&r, &ov->rect, sizeof r)) {
+            ov->rect = r;
+            real_SetWindowPos(ov->popup, NULL, r.left, r.top, r.right - r.left, r.bottom - r.top, SWP_NOACTIVATE | SWP_NOZORDER);
+            overlay_sync_needs_render(ov);
+        }
+        if (vis != ov->shown) {
+            ShowWindow(ov->popup, vis ? SW_SHOWNOACTIVATE : SW_HIDE);
+            ov->shown = vis;
+        }
+    }
+}
+
 typedef struct { HWND h; unsigned key; } LabelState;
 static LabelState g_labels[64];
 
@@ -96,7 +195,8 @@ static void render_label(HWND h) {
     RECT rc;
     if (!real_GetWindowRect(h, &rc)) return;
     int w = rc.right - rc.left, hgt = rc.bottom - rc.top;
-    if (w <= 0 || hgt <= 0 || !(GetWindowLongA(h, GWL_EXSTYLE) & WS_EX_LAYERED)) return;
+    Overlay *ov = find_overlay(h);
+    if (w <= 0 || hgt <= 0 || !ov) return;
     char txt[128] = "";
     GetWindowTextA(h, txt, sizeof txt);
     int disabled = !IsWindowEnabled(h);
@@ -139,10 +239,11 @@ static void render_label(HWND h) {
             p[2] = (unsigned char)(cr * a / 255);
             p[3] = (unsigned char)a;
         }
-        POINT src = {0, 0};
+        POINT src = {0, 0}, dst = {rc.left, rc.top};
         SIZE sz = {w, hgt};
         BLENDFUNCTION bf = {AC_SRC_OVER, 0, 255, AC_SRC_ALPHA};
-        BOOL ok = UpdateLayeredWindow(h, screen, NULL, &sz, mem, &src, 0, &bf, ULW_ALPHA);
+        BOOL ok = UpdateLayeredWindow(ov->popup, screen, &dst, &sz, mem, &src, 0, &bf, ULW_ALPHA);
+        if (ok && !ov->shown && IsWindowVisible(h)) { ShowWindow(ov->popup, SW_SHOWNOACTIVATE); ov->shown = 1; }
         if (g_verbose) shim_log("render_label %p '%s' %dx%d disabled=%d ok=%d err=%lu", (void *)h, txt, w, hgt, disabled, ok,
                                 ok ? 0 : GetLastError());
         SelectObject(mem, old);
@@ -159,6 +260,33 @@ static void render_label(HWND h) {
  * The painter alternates between "invalidate" and "draw" on successive calls (global toggle), hence two sends.
  */
 static HWND g_game_root;
+
+/*
+ * While we emulate a repaint, the painter fetches the *game window's* DC (GetDC) and draws its own small GDI
+ * label there at screen resolution - a tiny duplicate of the label we render in the overlay. Give it a throwaway
+ * memory DC for the duration so those pixels never reach the screen. (The bar art is drawn with DirectDraw blits
+ * and is unaffected.)
+ */
+HDC (WINAPI *g_next_GetDC)(HWND);
+int (WINAPI *g_next_ReleaseDC)(HWND, HDC);
+static int g_in_painter;
+static HDC g_scratch_dc[8];
+
+HDC WINAPI fix_GetDC(HWND h) {
+    if (g_in_painter) {
+        HDC dc = CreateCompatibleDC(NULL);
+        if (dc) {
+            for (int i = 0; i < 8; i++) if (!g_scratch_dc[i]) { g_scratch_dc[i] = dc; return dc; }
+            DeleteDC(dc);
+        }
+    }
+    return g_next_GetDC(h);
+}
+
+int WINAPI fix_ReleaseDC(HWND h, HDC dc) {
+    for (int i = 0; i < 8; i++) if (g_scratch_dc[i] == dc && dc) { g_scratch_dc[i] = NULL; DeleteDC(dc); return 1; }
+    return g_next_ReleaseDC(h, dc);
+}
 
 static BOOL CALLBACK repaint_child(HWND h, LPARAM lp) {
     char cls[32] = "";
@@ -179,10 +307,12 @@ static BOOL CALLBACK repaint_child(HWND h, LPARAM lp) {
         RECT wr; real_GetWindowRect(h, &wr);
         if (PtInRect(&wr, p)) state |= ODS_SELECTED;
     }
-    HDC dc = GetDC(h);
+    HDC dc = CreateCompatibleDC(NULL);   /* throwaway DC: the painter's own (tiny) label text goes nowhere; we draw labels ourselves */
     DRAWITEMSTRUCT d = {ODT_BUTTON, (UINT)GetDlgCtrlID(h), 0, ODA_DRAWENTIRE, state, h, dc, {0, 0, dw, dh}, 0};
+    g_in_painter = 1;
     for (int i = 0; i < 2; i++) SendMessageA(root, WM_DRAWITEM, d.CtlID, (LPARAM)&d);
-    ReleaseDC(h, dc);
+    g_in_painter = 0;
+    DeleteDC(dc);
     return TRUE;
 }
 
@@ -194,6 +324,7 @@ static VOID CALLBACK repaint_tick(HWND unused, UINT msg, UINT_PTR id, DWORD now)
     if (busy) return;
     busy = 1;
     flush_pending_statics();
+    sync_overlays();
     if (!g_game_root || !IsWindow(g_game_root)) { busy = 0; return; }
     EnumChildWindows(g_game_root, repaint_child, (LPARAM)g_game_root);
     busy = 0;
@@ -315,7 +446,8 @@ static void render_static(HWND h) {
     for (int i = 0; i < 256; i++) if (g_scolor[i].h == h) { col = g_scolor[i].col; have = 1; break; }
     if (!have) return;            /* not painted by the game yet: leave it to the system until we know its colour */
     col = ((col >> 24) == 1) ? RGB(255, 255, 255) : (col & 0xFFFFFF);   /* palette index: cannot be resolved here */
-    if (!(GetWindowLongA(h, GWL_EXSTYLE) & WS_EX_LAYERED)) SetWindowLongA(h, GWL_EXSTYLE, GetWindowLongA(h, GWL_EXSTYLE) | WS_EX_LAYERED);
+    Overlay *ov = make_overlay(h, 1);
+    if (!ov) return;
 
     int len = GetWindowTextLengthA(h);
     char *txt = (char *)HeapAlloc(GetProcessHeap(), HEAP_ZERO_MEMORY, (size_t)len + 2);
@@ -360,10 +492,11 @@ static void render_static(HWND h) {
             p[2] = (unsigned char)(cr * a / 255);
             p[3] = (unsigned char)a;
         }
-        POINT src = {0, 0};
+        POINT src = {0, 0}, dst = {rc.left, rc.top};
         SIZE sz = {w, hgt};
         BLENDFUNCTION bf = {AC_SRC_OVER, 0, 255, AC_SRC_ALPHA};
-        BOOL ok = UpdateLayeredWindow(h, screen, NULL, &sz, mem, &src, 0, &bf, ULW_ALPHA);
+        BOOL ok = UpdateLayeredWindow(ov->popup, screen, &dst, &sz, mem, &src, 0, &bf, ULW_ALPHA);
+        if (ok && !ov->shown && IsWindowVisible(h)) { ShowWindow(ov->popup, SW_SHOWNOACTIVATE); ov->shown = 1; }
         if (g_verbose) {
             LOGFONTA lf = {0};
             if (font) GetObjectA(font, sizeof lf, &lf);
@@ -386,6 +519,13 @@ static void refresh_static(HWND h) {
     if (!parent || !(GetWindowLongA(h, GWL_STYLE) & WS_CHILD)) return;
     GetClassNameA(h, cls, sizeof cls);
     if (is_text_static(h, cls) && get_child_map(parent, &m)) render_static(h);
+}
+
+/* A popup was moved/resized: forget what it last showed so the label is drawn again at the new size. */
+static void overlay_sync_needs_render(Overlay *ov) {
+    for (int i = 0; i < 64; i++) if (g_labels[i].h == ov->child) g_labels[i].key = 0;
+    for (int i = 0; i < 256; i++) if (g_statics[i].h == ov->child) g_statics[i].key = 0;
+    if (ov->is_static) refresh_static(ov->child); else render_label(ov->child);
 }
 
 static void flush_pending_statics(void) {
@@ -440,8 +580,7 @@ static LRESULT CALLBACK ret_proc(int code, WPARAM wp, LPARAM lp) {
             GetClassNameA(h, cls, sizeof cls);
             Map m;
             if (GetParent(h) && is_owner_draw_button(h, cls) && get_child_map(GetParent(h), &m)) {
-                SetWindowLongA(h, GWL_EXSTYLE, GetWindowLongA(h, GWL_EXSTYLE) | WS_EX_LAYERED);
-                render_label(h);
+                if (make_overlay(h, 0)) render_label(h);
             } else {
                 scale_control_font(h, NULL, 0);
                 refresh_static(h);
@@ -463,7 +602,7 @@ static LRESULT CALLBACK ret_proc(int code, WPARAM wp, LPARAM lp) {
         case WM_PAINT: {
             HWND h = r->message == WM_DRAWITEM ? ((const DRAWITEMSTRUCT *)r->lParam)->hwndItem : r->hwnd;
             if (h && r->message != WM_DRAWITEM && r->message != WM_PAINT) refresh_static(h);   /* text/size/visibility changed */
-            if (h && (GetWindowLongA(h, GWL_EXSTYLE) & WS_EX_LAYERED)) {
+            if (h && find_overlay(h)) {
                 char cls[32] = "";
                 GetClassNameA(h, cls, sizeof cls);
                 if (is_owner_draw_button(h, cls)) render_label(h);
@@ -560,4 +699,5 @@ void window_fix_install(void) {
     if (g_render_labels) SetTimer(NULL, 0, 50, repaint_tick);   /* runs on this (the game's) thread */
     shim_log("window fix: hooks CBT=%p RET=%p (thread %lu)", (void *)g_cbt, (void *)g_ret, (unsigned long)tid);
 }
+
 

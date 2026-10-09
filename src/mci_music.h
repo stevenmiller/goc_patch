@@ -1,4 +1,4 @@
-#pragma once
+﻿#pragma once
 #include <windows.h>
 #include <mmsystem.h>
 
@@ -17,6 +17,10 @@ extern BOOL (WINAPI *g_next_GetWindowRect)(HWND, LPRECT);
 BOOL WINAPI fix_GetClientRect(HWND, LPRECT);
 extern BOOL (WINAPI *g_next_GetClientRect)(HWND, LPRECT);
 void mixer_trace_install(HMODULE mod);
+HDC WINAPI fix_GetDC(HWND);
+int WINAPI fix_ReleaseDC(HWND, HDC);
+extern HDC (WINAPI *g_next_GetDC)(HWND);
+extern int (WINAPI *g_next_ReleaseDC)(HWND, HDC);
 void mixer_set_single(int on);
 LONG WINAPI fix_RegOpenKeyExA(HKEY, LPCSTR, DWORD, REGSAM, PHKEY);
 LONG WINAPI fix_RegCreateKeyExA(HKEY, LPCSTR, DWORD, LPSTR, DWORD, REGSAM, LPSECURITY_ATTRIBUTES, PHKEY, LPDWORD);
@@ -40,3 +44,5 @@ extern MCIERROR (WINAPI *g_exe_next_mciSendCommandA)(MCIDEVICEID, UINT, DWORD_PT
 
 extern MCIERROR (WINAPI *g_real_mciSendCommandA)(MCIDEVICEID, UINT, DWORD_PTR, DWORD_PTR);
 extern BOOL (WINAPI *g_real_mciGetErrorStringA)(MCIERROR, LPSTR, UINT);
+
+
